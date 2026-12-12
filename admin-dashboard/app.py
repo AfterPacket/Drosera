@@ -13,6 +13,7 @@ import csv
 import fnmatch
 import gzip
 import hashlib
+import heapq
 import hmac
 import io
 import ipaddress
@@ -552,13 +553,38 @@ def read_events(limit=200, ip_filter=None, since=None, max_days=7):
     return events
 
 
-def session_files(ip=None):
+def _session_names(prefix=None, limit=None):
+    """Recording filenames, newest first, without building a list of the folder.
+
+    The sessions folder can hold millions of entries. glob() plus sorted()
+    materialised every one of them per request and exceeded the dashboard's
+    container memory limit, so this streams the directory and, when a limit is
+    given, keeps only the newest `limit` names in a bounded heap.
+    """
     directory = STORAGE_DIR / "sessions"
     if not directory.is_dir():
         return []
-    pattern = f"{ip.replace(':', '_')}_*.cast" if ip else "*.cast"
+
+    def matching():
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = entry.name
+                if name.endswith(".cast") and (prefix is None or name.startswith(prefix)):
+                    yield name
+
+    if limit is None:
+        return sorted(matching(), reverse=True)
+    return heapq.nlargest(limit, matching())
+
+
+def session_files(ip=None, limit=None):
+    directory = STORAGE_DIR / "sessions"
+    if not directory.is_dir():
+        return []
+    prefix = f"{ip.replace(':', '_')}_" if ip else None
     out = []
-    for path in sorted(directory.glob(pattern), reverse=True):
+    for name in _session_names(prefix, limit):
+        path = directory / name
         try:
             stat = path.stat()
         except OSError:
@@ -682,7 +708,7 @@ def stitch_sessions(ip: str, max_frames: int = 40000):
     # and reading headers is cheap enough to do for all of them before deciding
     # how much of the frame budget each one gets.
     found = []
-    for path in sorted(directory.glob(f"{ip.replace(':', '_')}_*.cast")):
+    for path in sorted(directory / n for n in _session_names(f"{ip.replace(':', '_')}_")):
         head = _read_cast_header(path)
         try:
             fallback = path.stat().st_mtime
@@ -861,6 +887,12 @@ def api_holds():
 # rather than a guess -- but a container killed mid-session leaves one absent
 # forever, so recency is required too.
 LIVE_SESSION_WINDOW = 120
+# Newest recordings shown on the sessions page and per-IP page. The folder can
+# hold millions of files; the page only ever needs the most recent slice.
+SESSIONS_PAGE_LIMIT = 200
+DASHBOARD_ROW_LIMIT = 500
+_LIVE_CACHE = {"at": 0.0, "data": []}
+LIVE_CACHE_SECONDS = 5
 
 
 def live_sessions():
@@ -876,29 +908,41 @@ def live_sessions():
     if not directory.is_dir():
         return []
     now = time.time()
+    # The live page polls this every few seconds; scanning a multi-million-file
+    # folder on each poll is what kept the dashboard saturated. Serve a short cache.
+    if now - _LIVE_CACHE["at"] < LIVE_CACHE_SECONDS:
+        return _LIVE_CACHE["data"]
     out = []
-    for path in directory.glob("*.cast"):
-        if path.with_suffix(".meta.json").exists():
-            continue
-        try:
-            stat = path.stat()
-        except OSError:
-            continue
-        idle = now - stat.st_mtime
-        if idle > LIVE_SESSION_WINDOW:
-            continue
-        stem = path.stem
-        parts = stem.split("_")
-        out.append({
-            "name": path.name,
-            "ip": parts[0] if parts else "unknown",
-            "service": parts[-1] if len(parts) > 2 else "",
-            "bytes": stat.st_size,
-            "idle_seconds": round(idle, 1),
-            "started": datetime.fromtimestamp(stat.st_ctime, timezone.utc).isoformat(),
-        })
-    # Most recently active first: that is the one worth opening.
-    return sorted(out, key=lambda s: s["idle_seconds"])
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if not entry.name.endswith(".cast"):
+                continue
+            try:
+                stat = entry.stat()
+            except OSError:
+                continue
+            idle = now - stat.st_mtime
+            if idle > LIVE_SESSION_WINDOW:
+                continue
+            path = directory / entry.name
+            if path.with_suffix(".meta.json").exists():
+                continue
+            out.append(_live_entry(path, stat, idle))
+    out = sorted(out, key=lambda s: s["idle_seconds"])
+    _LIVE_CACHE.update(at=now, data=out)
+    return out
+
+
+def _live_entry(path, stat, idle):
+    parts = path.stem.split("_")
+    return {
+        "name": path.name,
+        "ip": parts[0] if parts else "unknown",
+        "service": parts[-1] if len(parts) > 2 else "",
+        "bytes": stat.st_size,
+        "idle_seconds": round(idle, 1),
+        "started": datetime.fromtimestamp(stat.st_ctime, timezone.utc).isoformat(),
+    }
 
 
 @app.route("/api/sessions/live")
@@ -958,9 +1002,20 @@ def _exempt(identity: dict, field: str) -> bool:
 @app.route("/")
 @require_auth
 def dashboard():
+    # Keep only the DASHBOARD_ROW_LIMIT most recently seen identities while
+    # streaming Redis. Holding every identity and rendering all of them made
+    # the page ~17MB and exhausted the container's memory on each load.
+    newest = []
+    for seq, (_, identity) in enumerate(iter_identities()):
+        key = (identity.get("last_seen") or "", seq)
+        if len(newest) < DASHBOARD_ROW_LIMIT:
+            heapq.heappush(newest, (key, identity))
+        elif key > newest[0][0]:
+            heapq.heapreplace(newest, (key, identity))
+
     rows = []
     countries = set()
-    for _, identity in iter_identities():
+    for _, identity in sorted(newest, key=lambda item: item[0], reverse=True):
         address = identity.get("ip") or "unknown"
         # geoip caches, so several thousand identities cost a few thousand
         # dictionary hits rather than a few thousand database reads.
@@ -979,7 +1034,6 @@ def dashboard():
             "country": code,
             "flag": country_flag(code),
         })
-    rows.sort(key=lambda r: r["last_seen"], reverse=True)
     # Only asked when the list came back empty: a healthy deployment renders
     # this page constantly and does not need a PING every time.
     return render_template("dashboard.html", rows=rows,
@@ -1136,7 +1190,7 @@ def ip_detail(ip):
                 and (e.get("payload") or "").strip()]
 
     credentials = identity.get("credentials") or []
-    recordings = session_files(ip)
+    recordings = session_files(ip, limit=SESSIONS_PAGE_LIMIT)
 
     # Time this address spent held in the tarpit. The closing TARPIT_HELD frame
     # carries the true total; keepalives report elapsed-since-start and summing
@@ -1176,7 +1230,7 @@ def ip_detail(ip):
 @app.route("/sessions")
 @require_auth
 def sessions():
-    return render_template("sessions.html", sessions=session_files(),
+    return render_template("sessions.html", sessions=session_files(limit=SESSIONS_PAGE_LIMIT),
                            csrf_token=g.csrf_token)
 
 
